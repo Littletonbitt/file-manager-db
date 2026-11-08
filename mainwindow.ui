@@ -41,9 +41,9 @@ QRadioButton::indicator {
    <widget class="QListWidget" name="listWidget">
     <property name="geometry">
      <rect>
-      <x>150</x>
+      <x>0</x>
       <y>80</y>
-      <width>711</width>
+      <width>861</width>
       <height>511</height>
      </rect>
     </property>
@@ -52,7 +52,7 @@ QRadioButton::indicator {
     <property name="geometry">
      <rect>
       <x>680</x>
-      <y>0</y>
+      <y>10</y>
       <width>141</width>
       <height>41</height>
      </rect>
@@ -90,16 +90,6 @@ QRadioButton::indicator {
      </rect>
     </property>
    </widget>
-   <widget class="QListWidget" name="disksdrives">
-    <property name="geometry">
-     <rect>
-      <x>0</x>
-      <y>100</y>
-      <width>151</width>
-      <height>491</height>
-     </rect>
-    </property>
-   </widget>
    <widget class="QLabel" name="additionalInfo">
     <property name="geometry">
      <rect>
@@ -118,12 +108,38 @@ QRadioButton::indicator {
      <rect>
       <x>560</x>
       <y>590</y>
-      <width>241</width>
+      <width>291</width>
       <height>21</height>
      </rect>
     </property>
     <property name="text">
      <string/>
+    </property>
+   </widget>
+   <widget class="QPushButton" name="showDrivesButton">
+    <property name="geometry">
+     <rect>
+      <x>320</x>
+      <y>10</y>
+      <width>111</width>
+      <height>41</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>Show drives</string>
+    </property>
+   </widget>
+   <widget class="QPushButton" name="viewTrashButton">
+    <property name="geometry">
+     <rect>
+      <x>460</x>
+      <y>10</y>
+      <width>101</width>
+      <height>41</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>Trash Can</string>
     </property>
    </widget>
   </widget>
