@@ -5,9 +5,7 @@
 #include <QListWidgetItem>
 #include <QFileInfo>
 #include <QDir>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
+#include "databasemanager.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -20,7 +18,7 @@ class MainWindow : public QMainWindow
     Q_OBJECT
 
 public:
-    MainWindow(QSqlDatabase database, int authenticatedUserId, QWidget *parent = nullptr);
+    MainWindow(DatabaseManager *databaseManager, int authenticatedUserId, QWidget *parent = nullptr);
     ~MainWindow();
 
 private slots:
@@ -39,7 +37,7 @@ private:
     Ui::MainWindow *ui;
     QDir current_dir;
     bool all_files;
-    QSqlDatabase db;
+    DatabaseManager *dbManager;
     int current_user_id;
     QString user_home_jail;
 
@@ -47,8 +45,10 @@ private:
     void compressToZip(const QFileInfo& file);
     void extractZip(const QFileInfo& file);
     void removeFileOrDirInfo(const QFileInfo& file);
+    void openTextEditorDialog(const QFileInfo& fileInfo);
+    void importAndValidateJson(const QFileInfo& fileInfo);
+    void importAndValidateXml(const QFileInfo& fileInfo);
     void exportSessionToJson();
     void exportAuditLogToXml();
-    void logOperation(const QString &operation_type, const QString &filename, const QString &location, qint64 size);
 };
 #endif // MAINWINDOW_H

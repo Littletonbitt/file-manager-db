@@ -1,9 +1,9 @@
 #include "mainwindow.h"
 #include "./ui_mainwindow.h"
+#include "securitymanager.h"
+
 #include <QMenu>
 #include <QAction>
-#include <QTextStream>
-#include <QFileDialog>
 #include <QFile>
 #include <QUrl>
 #include <QDesktopServices>
@@ -14,15 +14,19 @@
 #include <QFileSystemWatcher>
 #include <QMessageBox>
 #include <QInputDialog>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QXmlStreamWriter>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QSqlQuery>
+#include <QDateTime>
 
-MainWindow::MainWindow(QSqlDatabase database, int authenticatedUserId, QWidget *parent)
+MainWindow::MainWindow(DatabaseManager *databaseManager, int authenticatedUserId, QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
-    , db(database)
+    , dbManager(databaseManager)
     , current_user_id(authenticatedUserId)
 {
     ui->setupUi(this);
@@ -31,13 +35,7 @@ MainWindow::MainWindow(QSqlDatabase database, int authenticatedUserId, QWidget *
     ui->listWidget->setMovement(QListWidget::Static);
     ui->listWidget->setSpacing(15);
 
-    QString current_username = "default";
-    QSqlQuery query(db);
-    query.prepare("SELECT username FROM Users WHERE id = :id;");
-    query.bindValue(":id", current_user_id);
-    if (query.exec() && query.next()) {
-        current_username = query.value(0).toString();
-    }
+    QString current_username = dbManager->getUsernameById(current_user_id);
 
     user_home_jail = QString("/home/%1").arg(current_username);
     current_dir = QDir(user_home_jail);
@@ -120,13 +118,112 @@ void refreshPopupDrives(QListWidget* drivesList){
     }
 }
 
+void MainWindow::openTextEditorDialog(const QFileInfo &fileInfo)
+{
+    const qint64 MAX_TEXT_SIZE = 2 * 1024 * 1024;
+    if (fileInfo.size() > MAX_TEXT_SIZE) {
+        QMessageBox::warning(this, "Size Limit", "Файл превышает лимит 2 МБ для встроенного текстового редактора.");
+        return;
+    }
+
+    QFile file(fileInfo.absoluteFilePath());
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        dbManager->logOperationTransaction(current_user_id, "read", fileInfo.fileName(),
+                                           fileInfo.absoluteFilePath(), fileInfo.size(), "FAILED");
+        QMessageBox::critical(this, "Read Error", "Не удалось открыть файл для чтения.");
+        return;
+    }
+
+    QByteArray content = file.readAll();
+    file.close();
+
+    QDialog editorDialog(this);
+    editorDialog.setWindowTitle("Text Editor: " + fileInfo.fileName());
+    editorDialog.resize(650, 480);
+
+    QVBoxLayout *layout = new QVBoxLayout(&editorDialog);
+    QPlainTextEdit *textEdit = new QPlainTextEdit(&editorDialog);
+    textEdit->setPlainText(QString::fromUtf8(content));
+
+    QPushButton *saveBtn = new QPushButton("Save File", &editorDialog);
+    layout->addWidget(textEdit);
+    layout->addWidget(saveBtn);
+
+    connect(saveBtn, &QPushButton::clicked, [&]() {
+        if (!dbManager->checkFileOwnership(current_user_id, fileInfo.absoluteFilePath())) {
+            dbManager->logOperationTransaction(current_user_id, "modify", fileInfo.fileName(),
+                                               fileInfo.absoluteFilePath(), fileInfo.size(), "DENIED");
+            QMessageBox::critical(&editorDialog, "Access Denied", "Вы не являетесь владельцем этого файла.");
+            return;
+        }
+
+        QByteArray newData = textEdit->toPlainText().toUtf8();
+        if (newData.size() > MAX_TEXT_SIZE) {
+            QMessageBox::warning(&editorDialog, "Size Limit", "Размер текста превышает допустимый лимит 2 МБ.");
+            return;
+        }
+
+        QFile outFile(fileInfo.absoluteFilePath());
+        if (outFile.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+            outFile.write(newData);
+            outFile.close();
+            dbManager->logOperationTransaction(current_user_id, "modify", fileInfo.fileName(),
+                                               fileInfo.absoluteFilePath(), newData.size(), "SUCCESS");
+            updateDisplay();
+            editorDialog.accept();
+        } else {
+            dbManager->logOperationTransaction(current_user_id, "modify", fileInfo.fileName(),
+                                               fileInfo.absoluteFilePath(), fileInfo.size(), "FAILED");
+            QMessageBox::critical(&editorDialog, "Write Error", "Ошибка сохранения файла.");
+        }
+    });
+
+    editorDialog.exec();
+}
+
+void MainWindow::importAndValidateJson(const QFileInfo &fileInfo)
+{
+    QJsonObject parsedObj;
+    QString errorMsg;
+    if (SecurityManager::parseAndValidateJson(fileInfo.absoluteFilePath(), parsedObj, errorMsg)) {
+        dbManager->logOperationTransaction(current_user_id, "validate_json", fileInfo.fileName(),
+                                           fileInfo.absoluteFilePath(), fileInfo.size(), "SUCCESS");
+        int count = parsedObj["directory_contents"].toArray().size();
+        QString ts = parsedObj["timestamp"].toString();
+        QMessageBox::information(this, "JSON Validated",
+                                 QString("JSON прошел проверку схемы.\nДата снимка: %1\nЭлементов: %2")
+                                     .arg(ts).arg(count));
+    } else {
+        dbManager->logOperationTransaction(current_user_id, "validate_json", fileInfo.fileName(),
+                                           fileInfo.absoluteFilePath(), fileInfo.size(), "FAILED");
+        QMessageBox::critical(this, "JSON Validation Error", errorMsg);
+    }
+}
+
+void MainWindow::importAndValidateXml(const QFileInfo &fileInfo)
+{
+    QString summary;
+    QString errorMsg;
+    if (SecurityManager::parseAndValidateAuditXml(fileInfo.absoluteFilePath(), summary, errorMsg)) {
+        dbManager->logOperationTransaction(current_user_id, "validate_xml", fileInfo.fileName(),
+                                           fileInfo.absoluteFilePath(), fileInfo.size(), "SUCCESS");
+        QMessageBox::information(this, "XML Validated", summary);
+    } else {
+        dbManager->logOperationTransaction(current_user_id, "validate_xml", fileInfo.fileName(),
+                                           fileInfo.absoluteFilePath(), fileInfo.size(), "FAILED");
+        QMessageBox::critical(this, "XML Validation Error", errorMsg);
+    }
+}
+
 void MainWindow::exportSessionToJson()
 {
     QString targetFilePath = current_dir.absoluteFilePath("session_snapshot.json");
     QFile file(targetFilePath);
 
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        QMessageBox::critical(this, "JSON Error", "Could not create JSON export file. Check system path permissions.");
+        dbManager->logOperationTransaction(current_user_id, "export_json", "session_snapshot.json",
+                                           targetFilePath, 0, "FAILED");
+        QMessageBox::critical(this, "JSON Error", "Could not create JSON export file.");
         return;
     }
 
@@ -154,9 +251,10 @@ void MainWindow::exportSessionToJson()
     file.close();
 
     QFileInfo generatedFile(targetFilePath);
-    logOperation("create", "session_snapshot.json", targetFilePath, generatedFile.size());
+    dbManager->logOperationTransaction(current_user_id, "export_json", "session_snapshot.json",
+                                       targetFilePath, generatedFile.size(), "SUCCESS");
 
-    QMessageBox::information(this, "Success", QString("JSON Session Snapshot successfully generated:\n%1").arg(targetFilePath));
+    QMessageBox::information(this, "Success", QString("JSON Session Snapshot generated:\n%1").arg(targetFilePath));
     updateDisplay();
 }
 
@@ -166,6 +264,8 @@ void MainWindow::exportAuditLogToXml()
     QFile file(targetFilePath);
 
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        dbManager->logOperationTransaction(current_user_id, "export_xml", "audit_history_report.xml",
+                                           targetFilePath, 0, "FAILED");
         QMessageBox::critical(this, "XML Error", "Could not create XML export report file.");
         return;
     }
@@ -178,8 +278,8 @@ void MainWindow::exportAuditLogToXml()
     xml.writeAttribute("generated_at", QDateTime::currentDateTime().toString(Qt::ISODate));
     xml.writeAttribute("owner_id", QString::number(current_user_id));
 
-    QSqlQuery query(db);
-    query.prepare("SELECT o.timestamp, o.operation_type, f.filename, f.location, f.size "
+    QSqlQuery query(dbManager->database());
+    query.prepare("SELECT o.timestamp, o.operation_type, o.status, f.filename, f.location, f.size "
                   "FROM Operations o "
                   "JOIN Files f ON o.file_id = f.id "
                   "WHERE o.user_id = :user_id "
@@ -193,10 +293,10 @@ void MainWindow::exportAuditLogToXml()
             xml.writeStartElement("operation");
             xml.writeTextElement("timestamp", query.value(0).toString());
             xml.writeTextElement("type", query.value(1).toString());
-            xml.writeTextElement("target_name", query.value(2).toString());
-            xml.writeTextElement("absolute_path", query.value(3).toString());
-            xml.writeTextElement("file_size_bytes", query.value(4).toString());
-
+            xml.writeTextElement("status", query.value(2).toString());
+            xml.writeTextElement("target_name", query.value(3).toString());
+            xml.writeTextElement("absolute_path", query.value(4).toString());
+            xml.writeTextElement("file_size_bytes", query.value(5).toString());
             xml.writeEndElement();
         }
     }
@@ -207,12 +307,12 @@ void MainWindow::exportAuditLogToXml()
     file.close();
 
     QFileInfo generatedFile(targetFilePath);
-    logOperation("create", "audit_history_report.xml", targetFilePath, generatedFile.size());
+    dbManager->logOperationTransaction(current_user_id, "export_xml", "audit_history_report.xml",
+                                       targetFilePath, generatedFile.size(), "SUCCESS");
 
-    QMessageBox::information(this, "Success", QString("XML Relational Report successfully compiled:\n%1").arg(targetFilePath));
+    QMessageBox::information(this, "Success", QString("XML Relational Report compiled:\n%1").arg(targetFilePath));
     updateDisplay();
 }
-
 
 void MainWindow::on_showDrivesButton_clicked(){
     QDialog* popup = new QDialog(this);
@@ -242,8 +342,7 @@ void MainWindow::on_showDrivesButton_clicked(){
     connect(drivesList, &QListWidget::itemClicked, this, [this,popup](QListWidgetItem* item){
         QString selected_path = item->data(Qt::UserRole).toString();
 
-        QString cleanTargetPath = QDir::cleanPath(selected_path);
-        if (!cleanTargetPath.startsWith(this->user_home_jail)) {
+        if (!SecurityManager::isPathWithinJail(selected_path, this->user_home_jail)) {
             QMessageBox::critical(popup, "Access Denied", "Security Violation: Target volume path is outside of your jail constraints.");
             return;
         }
@@ -315,9 +414,8 @@ void MainWindow::setMemoryInfo()
         double memory_total = storage.bytesTotal() / 1024.0 / 1024.0 / 1024.0;
         double memory_available = storage.bytesAvailable() / 1024.0 / 1024.0 / 1024.0;
         ui->fileInfo->setText(QString("Free space: %1 GB (Total %2 GB)")
-                                  .arg(memory_available)
-                                  .arg(memory_total)
-                              );
+                                  .arg(memory_available, 0, 'f', 1)
+                                  .arg(memory_total, 0, 'f', 1));
     } else {
         ui->fileInfo->setText("Storage metrics unavailable");
     }
@@ -331,27 +429,31 @@ void MainWindow::on_radioButton_toggled(bool checked)
 
 void MainWindow::onFileItemDoubleClicked(QListWidgetItem* item)
 {
-    if (!ui->listWidget->currentItem()) return;
+    if (!item) return;
     QString target = item->data(Qt::UserRole).toString();
+    QString targetFullPath = current_dir.absoluteFilePath(target);
 
-    QString targetFullPath = QDir::cleanPath(current_dir.absoluteFilePath(target));
-    if (!targetFullPath.startsWith(user_home_jail)) {
+    if (!SecurityManager::isPathWithinJail(targetFullPath, user_home_jail)) {
         QMessageBox::warning(this, "Access Denied", "Jail Guardrail: Cannot navigate outside your profile boundary scope.");
         return;
     }
 
-    if (current_dir.cd(target)){
-        updateDisplay();
-    }
-
-    if (!(ui->listWidget->count())){
-        new QListWidgetItem("Nothing to show", ui->listWidget);
+    QFileInfo info(targetFullPath);
+    if (info.isDir()) {
+        if (current_dir.cd(target)){
+            updateDisplay();
+        }
+        if (!(ui->listWidget->count())){
+            new QListWidgetItem("Nothing to show", ui->listWidget);
+        }
+    } else {
+        openf(info, target);
     }
 }
 
 void MainWindow::on_backButton_clicked()
 {
-    if (current_dir.absolutePath() == user_home_jail) {
+    if (QDir::cleanPath(current_dir.absolutePath()) == QDir::cleanPath(user_home_jail)) {
         QMessageBox::warning(this, "Access Denied", "Jail Guardrail: Cannot ascend out of your assigned user home scope directory.");
         return;
     }
@@ -363,10 +465,9 @@ void MainWindow::on_searchPath_returnPressed()
 {
     QString userInput = ui->searchPath->text();
     QDir newDir(userInput);
-    QString cleanNewPath = QDir::cleanPath(newDir.absolutePath());
 
-    if (newDir.exists(userInput)){
-        if (!cleanNewPath.startsWith(user_home_jail)) {
+    if (newDir.exists()){
+        if (!SecurityManager::isPathWithinJail(newDir.absolutePath(), user_home_jail)) {
             QMessageBox::critical(this, "Access Denied", "Violation Exception: Absolute target path is out of user space.");
             ui->searchPath->setText(current_dir.absolutePath());
             return;
@@ -379,45 +480,39 @@ void MainWindow::on_searchPath_returnPressed()
 }
 
 bool MainWindow::openf(const QFileInfo& fileInfo, const QString& realName){
+    Q_UNUSED(realName);
     QString suffix = fileInfo.suffix().toLower();
-    QString workDir = current_dir.absolutePath();
 
-    QStringList code_ext = {"c", "py", "", "rs", "ts", "js", "cpp"};
-    if (code_ext.contains(suffix)){
-        QString appVi = "/usr/bin/vi";
-        QString lxterminal = "/usr/bin/lxterminal";
-        if (QFile::exists(lxterminal)){
-            QStringList arguments;
-            arguments << "-e" << appVi << realName;
-            return QProcess::startDetached(lxterminal, arguments, workDir);
-        }
-    }
-    QStringList docs_ext = {"doc", "docx", "docs"};
-    if (docs_ext.contains(suffix)){
-        return QDesktopServices::openUrl(QUrl::fromLocalFile(fileInfo.absoluteFilePath()));
-    }
-
-    if (suffix == "pdf" || suffix == "bin") {
-        return QDesktopServices::openUrl(QUrl::fromLocalFile(fileInfo.absoluteFilePath()));
+    QStringList text_ext = {"txt", "md", "c", "py", "rs", "ts", "js", "cpp", "h", "hpp", "json", "xml", "log", "csv", "html"};
+    if (text_ext.contains(suffix) || suffix.isEmpty()){
+        openTextEditorDialog(fileInfo);
+        return true;
     }
 
     return QDesktopServices::openUrl(QUrl::fromLocalFile(fileInfo.absoluteFilePath()));
 }
 
 void MainWindow::compressToZip(const QFileInfo& file){
+    const qint64 MAX_COMPRESS_INPUT = 200 * 1024 * 1024;
+    if (!file.isDir() && file.size() > MAX_COMPRESS_INPUT) {
+        QMessageBox::warning(this, "Size Limit", "Файл превышает максимальный размер для архивации (200 МБ).");
+        return;
+    }
+
     QProcess* process = new QProcess(this);
     QString workDir = current_dir.absolutePath();
     QString zipName = file.baseName() + ".zip";
     QString absoluteZipPath = current_dir.absoluteFilePath(zipName);
 
-    connect(process, &QProcess::finished, this, [this, process, zipName, absoluteZipPath](){
+    connect(process, &QProcess::finished, this, [this, process, zipName, absoluteZipPath](int exitCode){
         QFileInfo zipInfo(absoluteZipPath);
-        logOperation("create", zipName, absoluteZipPath, zipInfo.size());
+        QString status = (exitCode == 0) ? "SUCCESS" : "FAILED";
+        dbManager->logOperationTransaction(current_user_id, "compress", zipName,
+                                           absoluteZipPath, zipInfo.size(), status);
         updateDisplay();
         process->deleteLater();
     });
 
-    QString programZip = "zip";
     QStringList arguments;
     if (file.isDir()){
         arguments << "-r" << zipName << file.fileName();
@@ -426,49 +521,69 @@ void MainWindow::compressToZip(const QFileInfo& file){
     }
 
     process->setWorkingDirectory(workDir);
-    process->start(programZip, arguments);
+    process->start("zip", arguments);
 }
 
 void MainWindow::extractZip(const QFileInfo& file){
+    QString errorMsg;
+    if (!SecurityManager::validateZipArchive(file.absoluteFilePath(), errorMsg)) {
+        dbManager->logOperationTransaction(current_user_id, "extract", file.fileName(),
+                                           file.absoluteFilePath(), file.size(), "BLOCKED_SECURITY");
+        QMessageBox::critical(this, "ZIP Security Alert", errorMsg);
+        return;
+    }
+
     QProcess* process = new QProcess(this);
     QString workDir = current_dir.absolutePath();
-    connect(process, &QProcess::finished, this, [this,process](){
+    connect(process, &QProcess::finished, this, [this, process, file](int exitCode){
+        QString status = (exitCode == 0) ? "SUCCESS" : "FAILED";
+        dbManager->logOperationTransaction(current_user_id, "extract", file.fileName(),
+                                           file.absoluteFilePath(), file.size(), status);
         updateDisplay();
         process->deleteLater();
     });
-    QString program = "unzip";
+
     QStringList arguments;
     arguments << "-o" << file.fileName();
 
     process->setWorkingDirectory(workDir);
-    process->start(program, arguments);
+    process->start("unzip", arguments);
 }
 
 void MainWindow::removeFileOrDirInfo(const QFileInfo& file){
+    if (!dbManager->checkFileOwnership(current_user_id, file.absoluteFilePath())) {
+        dbManager->logOperationTransaction(current_user_id, "delete", file.fileName(),
+                                           file.absoluteFilePath(), file.size(), "DENIED");
+        QMessageBox::critical(this, "Access Denied", "Вы не являетесь владельцем данного объекта в БД.");
+        return;
+    }
+
     QMessageBox::StandardButton reply;
     reply = QMessageBox::question(this, "Confirm Deletion",
-                                  QString("Are you sure you want to permanently delete this file"),
-                                  QMessageBox::Yes | QMessageBox::No
-                                  );
+                                  QString("Are you sure you want to permanently delete '%1'?").arg(file.fileName()),
+                                  QMessageBox::Yes | QMessageBox::No);
     if (reply == QMessageBox::No){
         return;
     }
+
     QString targetName = file.fileName();
     QString targetPath = file.absoluteFilePath();
     qint64 targetSize = file.size();
     bool success = false;
+
     if (file.isDir()){
-        QDir dirToDelete(file.absoluteFilePath());
+        QDir dirToDelete(targetPath);
         success = dirToDelete.removeRecursively();
     } else {
-        success = QFile::remove(file.absoluteFilePath());
+        success = QFile::remove(targetPath);
     }
 
     if (success){
-        logOperation("delete", targetName, targetPath, targetSize);
+        dbManager->logOperationTransaction(current_user_id, "delete", targetName, targetPath, targetSize, "SUCCESS");
         updateDisplay();
     } else {
-        QMessageBox::critical(this, "Error", "Could not delete file. Check your file permissions");
+        dbManager->logOperationTransaction(current_user_id, "delete", targetName, targetPath, targetSize, "FAILED");
+        QMessageBox::critical(this, "Error", "Could not delete file. Check your file permissions.");
     }
 }
 
@@ -484,43 +599,52 @@ void MainWindow::showContextMenu(const QPoint& pos)
 
     if (item) {
         QString realName = item->data(Qt::UserRole).toString();
-        QAction* openAction = menu.addAction("Open");
+        QAction* openAction = menu.addAction("Open / Edit");
         QAction* deleteAction = menu.addAction("Delete");
         QAction* compressZipAction = nullptr;
         QAction* extractZipAction = nullptr;
+        QAction* validateJsonAction = nullptr;
+        QAction* validateXmlAction = nullptr;
 
         QString fullPath = current_dir.absoluteFilePath(realName);
         QFileInfo fileInfo(fullPath);
+        QString suffix = fileInfo.suffix().toLower();
 
-        if (fileInfo.suffix().toLower() == "zip") {
-            extractZipAction = menu.addAction("Extract here");
+        if (suffix == "zip") {
+            extractZipAction = menu.addAction("Extract here (Verified)");
         } else {
             compressZipAction = menu.addAction("Compress to zip");
         }
 
+        if (suffix == "json") {
+            validateJsonAction = menu.addAction("Parse & Validate JSON Schema");
+        } else if (suffix == "xml") {
+            validateXmlAction = menu.addAction("Parse & Validate XML (Anti-XXE)");
+        }
+
         QAction* selectedAction = menu.exec(ui->listWidget->mapToGlobal(pos));
+        if (!selectedAction) return;
 
         if (selectedAction == openAction) {
             if (fileInfo.isDir()) {
-                QString cleanTargetPath = QDir::cleanPath(fullPath);
-                if (!cleanTargetPath.startsWith(user_home_jail)) {
+                if (!SecurityManager::isPathWithinJail(fullPath, user_home_jail)) {
                     QMessageBox::critical(this, "Access Denied", "Violation Hook: Out of boundary bounds execution blocked.");
                     return;
                 }
                 if (current_dir.cd(realName)) {
-                    current_dir = fullPath;
                     updateDisplay();
                 }
             } else {
-                bool success = openf(fileInfo, realName);
-                if (!success) {
-                    qDebug() << "Failed to open the file. No default app found or access denied.";
-                }
+                openf(fileInfo, realName);
             }
         } else if (selectedAction == compressZipAction) {
             compressToZip(fileInfo);
         } else if (selectedAction == extractZipAction) {
             extractZip(fileInfo);
+        } else if (selectedAction == validateJsonAction) {
+            importAndValidateJson(fileInfo);
+        } else if (selectedAction == validateXmlAction) {
+            importAndValidateXml(fileInfo);
         } else if (selectedAction == deleteAction) {
             removeFileOrDirInfo(fileInfo);
         }
@@ -533,6 +657,7 @@ void MainWindow::showContextMenu(const QPoint& pos)
         QAction* exportXmlAction = menu.addAction("Export Audit Log History (XML)");
 
         QAction* selectedAction = menu.exec(ui->listWidget->mapToGlobal(pos));
+        if (!selectedAction) return;
 
         if (selectedAction == createDirAction) {
             bool ok;
@@ -540,28 +665,37 @@ void MainWindow::showContextMenu(const QPoint& pos)
                                                     "Enter folder name:", QLineEdit::Normal,
                                                     "New Folder", &ok);
             if (ok && !dirName.isEmpty()) {
+                QString fullDirPath = current_dir.absoluteFilePath(dirName);
+                if (!SecurityManager::isPathWithinJail(fullDirPath, user_home_jail)) {
+                    QMessageBox::critical(this, "Access Denied", "Недопустимое имя или путь директории.");
+                    return;
+                }
                 if (current_dir.mkdir(dirName)) {
-                    logOperation("create", dirName, current_dir.absoluteFilePath(dirName), 0);
+                    dbManager->logOperationTransaction(current_user_id, "create_dir", dirName, fullDirPath, 0, "SUCCESS");
                     updateDisplay();
                 } else {
+                    dbManager->logOperationTransaction(current_user_id, "create_dir", dirName, fullDirPath, 0, "FAILED");
                     QMessageBox::critical(this, "Error", "Could not create folder. It might already exist.");
                 }
             }
-        }
-
-        else if (selectedAction == createFileAction) {
+        } else if (selectedAction == createFileAction) {
             bool ok;
             QString fileName = QInputDialog::getText(this, "New File",
                                                      "Enter file name:", QLineEdit::Normal,
                                                      "untitled.txt", &ok);
             if (ok && !fileName.isEmpty()) {
                 QString fullFilePath = current_dir.absoluteFilePath(fileName);
+                if (!SecurityManager::isPathWithinJail(fullFilePath, user_home_jail)) {
+                    QMessageBox::critical(this, "Access Denied", "Недопустимое имя или путь файла.");
+                    return;
+                }
                 QFile file(fullFilePath);
                 if (file.open(QIODevice::WriteOnly)) {
                     file.close();
-                    logOperation("create", fileName, fullFilePath, 0);
+                    dbManager->logOperationTransaction(current_user_id, "create_file", fileName, fullFilePath, 0, "SUCCESS");
                     updateDisplay();
                 } else {
+                    dbManager->logOperationTransaction(current_user_id, "create_file", fileName, fullFilePath, 0, "FAILED");
                     QMessageBox::critical(this, "Error", "Could not create file. Check permissions.");
                 }
             }
@@ -572,33 +706,3 @@ void MainWindow::showContextMenu(const QPoint& pos)
         }
     }
 }
-
-void MainWindow::logOperation(const QString &operation_type, const QString &filename, const QString &location, qint64 size)
-{
-    if (!db.isOpen()) return;
-
-    QSqlQuery query;
-    query.prepare("INSERT INTO Files (filename, size, location, owner_id) "
-                  "VALUES (:filename, :size, :location, :owner_id) RETURNING id;");
-    query.bindValue(":filename", filename);
-    query.bindValue(":size", size);
-    query.bindValue(":location", location);
-    query.bindValue(":owner_id", current_user_id);
-
-    if (!query.exec() || !query.next()) {
-        qDebug() << "Failed to log file metadata relations entry:" << query.lastError().text();
-        return;
-    }
-    int file_id = query.value(0).toInt();
-
-    query.prepare("INSERT INTO Operations (operation_type, file_id, user_id) "
-                  "VALUES (:type, :file_id, :user_id);");
-    query.bindValue(":type", operation_type);
-    query.bindValue(":file_id", file_id);
-    query.bindValue(":user_id", current_user_id);
-
-    if (!query.exec()) {
-        qDebug() << "Failed to commit operational ledger transaction history:" << query.lastError().text();
-    }
-}
-
